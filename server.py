@@ -1889,6 +1889,15 @@ async def handle_completion(body: dict, req_id: str) -> dict:
     elif "vision" in model_lower:
         model_type = "vision"
 
+    # deepseek-chat — отдельная логика: формат вызова инструментов и список
+    # инструментов в промт НЕ попадают, а вижен и сёрч включаются принудительно,
+    # независимо от флагов командной строки (--no-search и т.п.).
+    is_chat_model = "chat" in model_lower
+    if is_chat_model:
+        tools = None
+        model_type = "vision"
+        rlog(req_id, f"deepseek-chat mode: tools stripped, model_type=vision")
+
     # reasoning_effort от Hermes: none/minimal/low/medium/high/xhigh/max/ultra/show/hide
     # Перебивается флагом --no-thinking. В единой модели глубокое мышление
     # включено по умолчанию — выключается только явным "none"/"hide" или
@@ -1902,6 +1911,9 @@ async def handle_completion(body: dict, req_id: str) -> dict:
         else:
             thinking_enabled = body.get("thinking_enabled", True)
     search_enabled = body.get("search_enabled", default_search)
+    if is_chat_model:
+        search_enabled = True
+        rlog(req_id, "deepseek-chat mode: search forced on")
 
     client = create_client()
 
@@ -2247,39 +2259,56 @@ async def handle_completion(body: dict, req_id: str) -> dict:
                 tool_calls = parse_tool_calls(full_text, tools)
                 had_tool_call = bool(tool_calls)
 
+                # DeepSeek reasoning-модели иногда «продумывают» вызов целиком
+                # в think-фрагменте и не дублируют его в content (текст пуст).
+                # Тогда вызов достаём из думания, иначе тул так и не выполнится.
+                think_recovered = False
+                if not had_tool_call and not full_text.strip() and think_text.strip():
+                    think_calls = parse_tool_calls(think_text, tools)
+                    if think_calls:
+                        tool_calls = think_calls
+                        had_tool_call = True
+                        think_recovered = True
+                        rlog(req_id, f"TOOL CALLS recovered from think (content empty): {json.dumps(tool_calls, ensure_ascii=False)}")
+
                 if had_tool_call:
                     rlog(req_id, f"TOOL CALLS detected ({len(tool_calls)}): {json.dumps(tool_calls, ensure_ascii=False)}")
+                    if think_recovered:
+                        # Вызов был в думании, content пуст — регион забирать нечего:
+                        # think уже ушёл клиенту как reasoning_content, нарратива нет.
+                        rlog(req_id, "Tool call in think — region skipped, emitting tool_calls only")
+                    else:
                     # Нарратив до/после инструментального региона. Регион — либо
                     # весь блок ```Вызов ... ``` (вместе с фенсами), либо сырой XML.
-                    masked_full = _mask_code_fences(full_text, keep_vyzov=True) if MASK_CODE_FENCES else full_text
-                    spans = _vyzov_block_spans(masked_full)
-                    region = None
-                    # Регион — первый блок Вызов верхнего уровня, внутри которого
-                    # есть tool-тег. Литеральное упоминание <usr_tool_calls> в прозе
-                    # (вне блока) регионом не является.
-                    for s, e in spans:
-                        if _TOOL_OPEN_RE.search(masked_full, s, e):
-                            region = (s, e)
-                            break
-                    if region is None:
-                        m = _TOOL_OPEN_RE.search(masked_full)
-                        if m:
-                            region = (m.start(), _tool_region_end(masked_full, m.start()))
-                    if region:
-                        region_start, region_end = region
-                        before = full_text[:region_start]
-                        if before:
-                            before = _strip_tool_tags(before)
-                            chunk_str = openai_chunk(chunk_id, created, model, before, None)
-                            rlog(req_id, f"STREAM CHUNK: text_before_tool ({len(before)} chars)  size={len(chunk_str)}")
-                            on_chunk(chunk_str)
-                        tail = _strip_tool_tags(_strip_vyzov_blocks(full_text[region_end:])).lstrip("\n")
-                        if tail:
-                            chunk_str = openai_chunk(chunk_id, created, model, tail, None)
-                            rlog(req_id, f"STREAM CHUNK: text_after_tool ({len(tail)} chars)  size={len(chunk_str)}")
-                            on_chunk(chunk_str)
-                    else:
-                        rlog(req_id, "TOOL CALL PARSE edge: tool tags not found in masked text — regions skipped")
+                        masked_full = _mask_code_fences(full_text, keep_vyzov=True) if MASK_CODE_FENCES else full_text
+                        spans = _vyzov_block_spans(masked_full)
+                        region = None
+                        # Регион — первый блок Вызов верхнего уровня, внутри которого
+                        # есть tool-тег. Литеральное упоминание <usr_tool_calls> в прозе
+                        # (вне блока) регионом не является.
+                        for s, e in spans:
+                            if _TOOL_OPEN_RE.search(masked_full, s, e):
+                                region = (s, e)
+                                break
+                        if region is None:
+                            m = _TOOL_OPEN_RE.search(masked_full)
+                            if m:
+                                region = (m.start(), _tool_region_end(masked_full, m.start()))
+                        if region:
+                            region_start, region_end = region
+                            before = full_text[:region_start]
+                            if before:
+                                before = _strip_tool_tags(before)
+                                chunk_str = openai_chunk(chunk_id, created, model, before, None)
+                                rlog(req_id, f"STREAM CHUNK: text_before_tool ({len(before)} chars)  size={len(chunk_str)}")
+                                on_chunk(chunk_str)
+                            tail = _strip_tool_tags(_strip_vyzov_blocks(full_text[region_end:])).lstrip("\n")
+                            if tail:
+                                chunk_str = openai_chunk(chunk_id, created, model, tail, None)
+                                rlog(req_id, f"STREAM CHUNK: text_after_tool ({len(tail)} chars)  size={len(chunk_str)}")
+                                on_chunk(chunk_str)
+                        else:
+                            rlog(req_id, "TOOL CALL PARSE edge: tool tags not found in masked text — regions skipped")
                     # All tool calls in one chunk with correct indices
                     chunk_str = openai_tool_calls_chunk(chunk_id, created, model, tool_calls)
                     names = [tc['name'] for tc in tool_calls]
