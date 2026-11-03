@@ -853,6 +853,31 @@ def _frame_for_key(session_id: str, key: str) -> dict | None:
     return None
 
 
+def _session_tip(session_id: str) -> int | None:
+    """Фактический кончик цепочки сообщений сессии: последний записанный
+    response_msg_id (кадры append-only, генерации сериализованы семафором).
+
+    steer-режим: каждый steer превращается в новый nkey (в истории появляется
+    ещё одно user-сообщение), поэтому поиск кадра по pkey (хэш истории БЕЗ
+    новых steer) всегда возвращает старый кадр — steer-запросы цеплялись к
+    одному и тому же parent и ветвили сессию: DeepSeek считал каждый новый
+    user-кончик перезаписью предыдущего, и вся история между ними терялась.
+    """
+    ids = [f.get("response_msg_id") for f in _session_frames.get(session_id, [])]
+    ids = [i for i in ids if isinstance(i, int)]
+    return max(ids) if ids else None
+
+
+def _follow_session_tip(session_id: str, parent_message_id: int | None, req_id: str) -> int | None:
+    """Поднимает parent до фактического кончика сессии, если он новее."""
+    tip = _session_tip(session_id)
+    if tip is not None and (parent_message_id is None or tip > parent_message_id):
+        if tip != parent_message_id:
+            rlog(req_id, f"PARENT → session tip {tip} (was {parent_message_id})")
+        return tip
+    return parent_message_id
+
+
 def _record_turn(session_id: str, key: str, parent_id: int | None,
                  response_msg_id: int, user_text: str):
     _session_frames.setdefault(session_id, []).append({
@@ -2151,6 +2176,9 @@ async def handle_completion(body: dict, req_id: str) -> dict:
         # Tool result — reuse session from nkey (same user msgs = same conversation)
         if existing and is_tool_result:
             session_id, parent_message_id, _, _ = existing if len(existing) == 4 else (*existing, None)
+            # steer мог уйти в сессию позже записанного parent — цепляемся
+            # к фактическому кончику, иначе ветвим историю (см. _session_tip).
+            parent_message_id = _follow_session_tip(session_id, parent_message_id, req_id)
             rlog(req_id, f"TOOL RESULT — continue session {session_id} parent={parent_message_id}")
         elif existing:
             # Identical user/system messages already answered → regenerate from the
@@ -2176,6 +2204,9 @@ async def handle_completion(body: dict, req_id: str) -> dict:
                 # point instead of following the clobbered latest parent.
                 frame_p = _frame_for_key(session_id, pkey)
                 parent_message_id = frame_p["response_msg_id"] if frame_p else existing[1]
+                # steer-ходы записываются под новыми nkey — кадр по pkey указывает
+                # на устаревшее сообщение. Цепляемся к кончику сессии.
+                parent_message_id = _follow_session_tip(session_id, parent_message_id, req_id)
                 is_continuation = True
                 rlog(req_id, f"CONTINUE via pkey={pkey} → session {session_id} parent={parent_message_id}"
                      f"{'' if frame_p else ' (fallback to store)'}")
@@ -2195,6 +2226,7 @@ async def handle_completion(body: dict, req_id: str) -> dict:
             session_id = existing[0]
             frame_p = _frame_for_key(session_id, pkey)
             parent_message_id = frame_p["response_msg_id"] if frame_p else existing[1]
+            parent_message_id = _follow_session_tip(session_id, parent_message_id, req_id)
             is_continuation = True
             rlog(req_id, f"CONTINUE via pkey={pkey} → session {session_id} parent={parent_message_id}"
                  f"{'' if frame_p else ' (fallback to store)'}")
