@@ -1475,6 +1475,30 @@ def _flag_call_format_issue(messages: list[dict], req_id: str, reason: str) -> N
     rlog(req_id, f"FORMAT DETECT: {reason} — flagged keys={nkey}/{pkey or '-'}")
 
 
+def _unseen_tool_results(session_id: str, messages: list[dict]) -> list[dict]:
+    """Результаты инструментов из хвоста client-истории, которые DeepSeek ещё
+    не получал: все role=tool сообщения после последней записанной
+    assistant-реплики (выравнивание через _map_client_tail).
+
+    steer-режим: Hermes доставляет user-сообщение отдельным ходом; результаты
+    вызовов, выполненных после последнего пересланного результата, оказываются
+    в истории ПЕРЕД этим user-сообщением. Без этого хелпера continuation-ветка
+    шлёт голый steer-текст, а результаты теряются.
+    """
+    try:
+        mapped = _map_client_tail(session_id, messages)
+    except Exception:
+        return []
+    if not mapped:
+        return []
+    positions = [p for p, m in enumerate(messages) if m.get("role") == "assistant"]
+    last_ord = max(mapped)
+    if last_ord >= len(positions):
+        return []
+    cut = positions[last_ord] + 1
+    return [m for m in messages[cut:] if m.get("role") == "tool"]
+
+
 def _last_call_format_issue(messages: list[dict]) -> bool:
     """_call_format_issue для последнего assistant-сообщения с вызовом тула
     (tool_calls или теги вызова в тексте), идя с конца истории."""
@@ -2254,10 +2278,25 @@ async def handle_completion(body: dict, req_id: str) -> dict:
             prompt = _TOOL_FORMAT_WARNING + "\n\n" + prompt
         rlog(req_id, f"ACTION: regenerate (rollback) → raw message (no User: prefix)")
     elif is_continuation:
-        prompt = last_content
+        # steer-режим: user-сообщение может идти в истории СРАЗУ ЗА
+        # непересланными результатами вызовов. Голый last_content терял их
+        # (call_182100e7: wrap e6 → steer-only → wrap e8, результат e7
+        # пропал). Собираем непересланные результаты из хвоста истории
+        # и добавляем steer-текст после них.
+        unseen = _unseen_tool_results(session_id, messages)
+        if unseen:
+            parts = []
+            for m in unseen:
+                tc_id = m.get("tool_call_id", "unknown")
+                formatted = _truncate_content(_pretty_json(m.get("content", "")))
+                parts.append(f"<tool_result id=\"{tc_id}\">\n{formatted}\n</tool_result>")
+            prompt = "\n".join(parts) + "\n\n" + last_content
+            rlog(req_id, f"ACTION: continue session → {len(unseen)} unseen tool_result(s) + raw message")
+        else:
+            prompt = last_content
+            rlog(req_id, f"ACTION: continue session → raw message (no User: prefix)")
         if _flagged:
             prompt = _TOOL_FORMAT_WARNING + "\n\n" + prompt
-        rlog(req_id, f"ACTION: continue session → raw message (no User: prefix)")
     else:
         # New session — include full conversation history
         prompt = messages_to_prompt(messages, tools)
