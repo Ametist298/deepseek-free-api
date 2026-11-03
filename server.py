@@ -360,6 +360,12 @@ _session_store: dict[str, tuple[str, int | None, bool, list | None]] = {}
 # запросе этой беседы перед промтом ставится _TOOL_FORMAT_WARNING.
 _malformed_call_keys: set[str] = set()
 
+# Имена инструментов, последний вызов которых прошёл по неосновному
+# (не-usr) формату — вызов распознан и исполнен, id у клиента есть.
+# Предупреждение ставится адресно при получении результата ЭТОГО вызова
+# (по имени из tool_call_id → assistant.tool_calls в истории).
+_nonprimary_tool_names: set[str] = set()
+
 
 class RetryLaterError(Exception):
     """Raised when an exact retry arrives while the original request is still pending."""
@@ -1551,7 +1557,17 @@ def messages_to_prompt(messages: list[dict], tools: list[dict] | None = None) ->
         content = _truncate_content(_pretty_json(content))
         if role == "tool":
             tc_id = m.get("tool_call_id", "unknown")
-            warn = f"{_TOOL_FORMAT_WARNING}\n\n" if i > 0 and messages[i - 1].get("role") == "assistant" and _call_format_issue(messages[i - 1]) else ""
+            warn = ""
+            if i > 0 and messages[i - 1].get("role") == "assistant":
+                prev = messages[i - 1]
+                prev_names = [tc.get("function", {}).get("name", "") for tc in (prev.get("tool_calls") or [])]
+                name_hit = [n for n in prev_names if n and n in _nonprimary_tool_names]
+                if name_hit:
+                    for n in name_hit:
+                        _nonprimary_tool_names.discard(n)
+                    warn = f"{_TOOL_FORMAT_WARNING}\n\n"
+                elif _call_format_issue(prev):
+                    warn = f"{_TOOL_FORMAT_WARNING}\n\n"
             parts.append(f"{warn}{user_pfx}{lt}tool_result id={dq}{tc_id}{dq}{gt}\n{content}\n{lt}/tool_result{gt}")
         elif role == "assistant":
             tc_xml = _tool_calls_to_xml(m.get("tool_calls"))
@@ -2160,7 +2176,26 @@ async def handle_completion(body: dict, req_id: str) -> dict:
     # перед промтом ставится точечное предупреждение _TOOL_FORMAT_WARNING.
     _req_nkey = _hash_messages(_user_messages(messages))
     _req_pkey = _prefix_key(messages)
-    _flagged = bool(_malformed_call_keys & {_req_nkey, _req_pkey}) or _last_call_format_issue(messages)
+    # Адресная привязка: предупреждение при получении результата вызова,
+    # который прошёл по неосновному формату. Связь результата с вызовом —
+    # через tool_call_id → assistant.tool_calls → имя инструмента.
+    _result_call_names: list[str] = []
+    for _m in reversed(messages):
+        if _m.get("role") == "assistant" and _m.get("tool_calls"):
+            _result_call_names = [
+                tc.get("function", {}).get("name", "") for tc in _m["tool_calls"]
+            ]
+            break
+    _name_hits = [n for n in _result_call_names if n and n in _nonprimary_tool_names]
+    if _name_hits:
+        for n in _name_hits:
+            _nonprimary_tool_names.discard(n)
+        rlog(req_id, f"FORMAT DETECT: results for non-primary calls {_name_hits} — warning for this turn")
+    _flagged = (
+        bool(_name_hits)
+        or bool(_malformed_call_keys & {_req_nkey, _req_pkey})
+        or _last_call_format_issue(messages)
+    )
     _malformed_call_keys.discard(_req_nkey)
     _malformed_call_keys.discard(_req_pkey)
 
@@ -2369,6 +2404,7 @@ async def handle_completion(body: dict, req_id: str) -> dict:
                     if not had_tool_call and _text_has_unparsed_tool_tags(full_text):
                         _flag_call_format_issue(messages, req_id, "tool tags present but no valid call parsed")
                     elif had_tool_call and not think_recovered and "<usr_tool_call" not in full_text:
+                        _nonprimary_tool_names.update(tc["name"] for tc in tool_calls)
                         _flag_call_format_issue(messages, req_id, "call parsed in non-primary (non-usr) format")
 
                 if had_tool_call:
@@ -2545,6 +2581,7 @@ async def handle_completion(body: dict, req_id: str) -> dict:
         if not had_tool_call and _text_has_unparsed_tool_tags(full_text):
             _flag_call_format_issue(messages, req_id, "tool tags present but no valid call parsed")
         elif had_tool_call and "<usr_tool_call" not in full_text:
+            _nonprimary_tool_names.update(tc["name"] for tc in tool_calls)
             _flag_call_format_issue(messages, req_id, "call parsed in non-primary (non-usr) format")
     if result and result.get("lastAssistantMessageId"):
         nkey = _hash_messages(_user_messages(messages))
