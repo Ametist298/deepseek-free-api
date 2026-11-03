@@ -1399,6 +1399,53 @@ def _strip_assistant_preamble(content: str) -> str:
     return re.sub(r'^\s*thinking\s*response\s*', '', content, count=1)
 
 
+_TOOL_FORMAT_WARNING = (
+    "Зафиксирован неверный формат вызова инструмента. "
+    "Использование правильного формата вызова и протокола его проверки обязательно!"
+)
+
+# Теги вызовов инструментов: наши (usr_) и характерные для DeepSeek
+# (call/calls/parameter/invoke без префикса). Наличие таких тегов в тексте
+# ассистента при отсутствии распознанного вызова — признак битого вызова.
+_TOOL_TAG_HINT_RE = re.compile(
+    r'<\s*/?\s*(?:usr_)?(?:tool_call|tool_calls|call|calls|invoke|parameter|param)\b',
+    re.I,
+)
+
+
+def _call_format_issue(assistant_msg: dict) -> bool:
+    """True — вызов в этом assistant-сообщении был не в основном usr_-формате
+    либо является битым.
+
+    Логика: в тексте (вне код-блоков — примеры формата там не считаются)
+    есть теги вызова (наши или дипсиковые: call/calls/parameter/invoke),
+    но основного <usr_tool_call...> нет. Значит вызов либо пришёл по
+    альтернативному формату (мы его исполняем, но формат неверный), либо
+    вообще не распознан (битый: разные открывающие/закрывающие теги и т.п.).
+    """
+    c = assistant_msg.get("content")
+    text = c if isinstance(c, str) else ""
+    outside = "".join(seg for seg, code in _code_segments(text) if not code)
+    if "<usr_tool_call" in outside:
+        return False  # основной формат — ок
+    if assistant_msg.get("tool_calls"):
+        return True  # распознан по альтернативному формату
+    return bool(_TOOL_TAG_HINT_RE.search(outside))
+
+
+def _last_call_format_issue(messages: list[dict]) -> bool:
+    """_call_format_issue для последнего assistant-сообщения с вызовом тула
+    (tool_calls или теги вызова в тексте), идя с конца истории."""
+    for m in reversed(messages):
+        if m.get("role") != "assistant":
+            continue
+        c = m.get("content")
+        text = c if isinstance(c, str) else ""
+        if m.get("tool_calls") or _TOOL_TAG_HINT_RE.search(text):
+            return _call_format_issue(m)
+    return False
+
+
 def messages_to_prompt(messages: list[dict], tools: list[dict] | None = None) -> str:
     parts = []
     if tools:
@@ -1482,7 +1529,8 @@ def messages_to_prompt(messages: list[dict], tools: list[dict] | None = None) ->
         content = _truncate_content(_pretty_json(content))
         if role == "tool":
             tc_id = m.get("tool_call_id", "unknown")
-            parts.append(f"{user_pfx}{lt}tool_result id={dq}{tc_id}{dq}{gt}\n{content}\n{lt}/tool_result{gt}")
+            warn = f"{_TOOL_FORMAT_WARNING}\n\n" if i > 0 and messages[i - 1].get("role") == "assistant" and _call_format_issue(messages[i - 1]) else ""
+            parts.append(f"{warn}{user_pfx}{lt}tool_result id={dq}{tc_id}{dq}{gt}\n{content}\n{lt}/tool_result{gt}")
         elif role == "assistant":
             tc_xml = _tool_calls_to_xml(m.get("tool_calls"))
             if content and tc_xml:
@@ -1498,7 +1546,8 @@ def messages_to_prompt(messages: list[dict], tools: list[dict] | None = None) ->
             prev = messages[i - 1]
             if prev.get("role") == "assistant" and prev.get("tool_calls"):
                 tc_id = m.get("tool_call_id", "unknown")
-                parts.append(f"{user_pfx}{lt}tool_result id={dq}{tc_id}{dq}{gt}\n{content}\n{lt}/tool_result{gt}")
+                warn = f"{_TOOL_FORMAT_WARNING}\n\n" if _call_format_issue(prev) else ""
+                parts.append(f"{warn}{user_pfx}{lt}tool_result id={dq}{tc_id}{dq}{gt}\n{content}\n{lt}/tool_result{gt}")
             else:
                 parts.append(f"{user_pfx}{content}")
         else:
@@ -2115,7 +2164,12 @@ async def handle_completion(body: dict, req_id: str) -> dict:
             display_len = len(content)
             rlog(req_id, f"ACTION: wrap tool_result (fallback) → DeepSeek id={tc_id}")
             rlog(req_id, f"Tool result content ({orig_len} chars → {display_len} chars{' — TRUNCATED' if display_len < orig_len else ''}): {content[:500]}")
-        prompt += "\n\n" + tool_coll_header
+        # Правила вызова тулов после каждого результата не повторяем — не работает.
+        # Вместо этого: если прошлый вызов был в неосновном формате или битый,
+        # перед результатом идёт точечное предупреждение (см. _TOOL_FORMAT_WARNING).
+        if _last_call_format_issue(messages):
+            prompt = _TOOL_FORMAT_WARNING + "\n\n" + prompt
+            rlog(req_id, "FORMAT WARNING: non-primary/malformed tool call detected — warning prepended to tool_result")
     elif is_rollback:
         prompt = last_content
         rlog(req_id, f"ACTION: regenerate (rollback) → raw message (no User: prefix)")
