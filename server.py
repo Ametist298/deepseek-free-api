@@ -773,6 +773,12 @@ def _hash_messages(msgs: list[dict]) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+# Маркер внеполосных (steer) user-сообщений Hermes. Такие сообщения —
+# настоящие user-ходы: в хэшах ключей (nkey/pkey) они должны учитываться
+# одинаково, иначе ключ продолжения не совпадёт с ключом записи.
+_STEER_MARKER = "[OUT-OF-BAND USER MESSAGE"
+
+
 def _user_messages(msgs: list[dict]) -> list[dict]:
     """Extract only user + system messages — stable across turns."""
     return [{"role": m["role"], "content": m.get("content", "")}
@@ -780,7 +786,14 @@ def _user_messages(msgs: list[dict]) -> list[dict]:
 
 
 def _strip_tool_results(msgs: list[dict]) -> list[dict]:
-    """Remove tool result messages (role=tool, or user preceded by assistant with tool_calls)."""
+    """Remove tool result messages (role=tool, or user preceded by assistant with tool_calls).
+
+    steer-сообщения (OUT-OF-BAND маркер Hermes) НЕ выкидываются, даже если
+    стоят после assistant с tool_calls: это настоящие user-сообщения, и их
+    выбрасывание ломало соответствие nkey/pkey — ход, записанный под nkey со
+    всеми steer, никогда не находился pkey-ом последующего сообщения (steer-ы
+    из префикса выпадали), и сессия начиналась заново.
+    """
     result: list[dict] = []
     i = 0
     while i < len(msgs):
@@ -792,9 +805,18 @@ def _strip_tool_results(msgs: list[dict]) -> list[dict]:
             result.append(m)
             i += 1
             if m.get("tool_calls"):
-                # Skip following user messages (tool results)
-                while i < len(msgs) and msgs[i].get("role") in ("user", "tool"):
-                    i += 1
+                # Skip following user messages (tool results) — but keep
+                # OUT-OF-BAND (steer) user messages: they are real user turns.
+                while i < len(msgs):
+                    nxt = msgs[i]
+                    if nxt.get("role") == "tool":
+                        i += 1
+                        continue
+                    if (nxt.get("role") == "user"
+                            and _STEER_MARKER not in str(nxt.get("content", ""))):
+                        i += 1
+                        continue
+                    break
             continue
         result.append(m)
         i += 1
