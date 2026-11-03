@@ -354,6 +354,12 @@ async def _upload_attachments(client: DeepSeekClient, attachments: list[tuple[st
 # session_id, parent_message_id, had_tool_call, tool_calls_cache
 _session_store: dict[str, tuple[str, int | None, bool, list | None]] = {}
 
+# Ключи бесед (nkey/pkey), в последнем ответе которых были теги вызова
+# инструментов, но валидный вызов не распознан (битый вызов: закрывающий
+# тег без открывающего, разные семейства тегов и т.п.). На следующем
+# запросе этой беседы перед промтом ставится _TOOL_FORMAT_WARNING.
+_malformed_call_keys: set[str] = set()
+
 
 class RetryLaterError(Exception):
     """Raised when an exact retry arrives while the original request is still pending."""
@@ -1433,6 +1439,30 @@ def _call_format_issue(assistant_msg: dict) -> bool:
     return bool(_TOOL_TAG_HINT_RE.search(outside))
 
 
+def _text_has_unparsed_tool_tags(text: str) -> bool:
+    """True — в тексте (вне код-блоков) остались теги вызова инструментов.
+
+    Вызывается для сырого ответа DeepSeek, когда валидный вызов НЕ
+    распознан: теги при отсутствии вызова — битый вызов (закрывающий
+    тег без открывающего, смесь семейств тегов и т.п.).
+    """
+    outside = "".join(seg for seg, code in _code_segments(text) if not code)
+    return bool(_TOOL_TAG_HINT_RE.search(outside))
+
+
+def _flag_malformed_call(messages: list[dict], full_text: str, req_id: str) -> None:
+    """Если в ответе есть теги вызова, но валидный вызов не распознан —
+    запомнить ключи беседы: на следующем запросе ставится предупреждение."""
+    if not _text_has_unparsed_tool_tags(full_text):
+        return
+    nkey = _hash_messages(_user_messages(messages))
+    _malformed_call_keys.add(nkey)
+    pkey = _prefix_key(messages)
+    if pkey:
+        _malformed_call_keys.add(pkey)
+    rlog(req_id, f"FORMAT DETECT: tool tags present but no valid call parsed — flagged keys={nkey}/{pkey or '-'}")
+
+
 def _last_call_format_issue(messages: list[dict]) -> bool:
     """_call_format_issue для последнего assistant-сообщения с вызовом тула
     (tool_calls или теги вызова в тексте), идя с конца истории."""
@@ -2132,6 +2162,16 @@ async def handle_completion(body: dict, req_id: str) -> dict:
             rlog(req_id, f"SESSION: NEW {session_id} (no user/tool role) nkey={nkey} pkey={pkey or '(empty)'}")
 
     # ── Build prompt ─────────────────────────────────────────
+    # Правила вызова тулов после каждого результата не повторяем — не работает.
+    # Вместо этого: если прошлый вызов был битым (теги без валидного вызова,
+    # поймано при парсинге ответа) или в неосновном формате (видно из истории),
+    # перед промтом ставится точечное предупреждение _TOOL_FORMAT_WARNING.
+    _req_nkey = _hash_messages(_user_messages(messages))
+    _req_pkey = _prefix_key(messages)
+    _flagged = bool(_malformed_call_keys & {_req_nkey, _req_pkey}) or _last_call_format_issue(messages)
+    _malformed_call_keys.discard(_req_nkey)
+    _malformed_call_keys.discard(_req_pkey)
+
     if is_tool_result and session_new:
         # Для tool_result нет маппинга сессии (обрыв/зачистка). Голый
         # <tool_result> первым сообщением нового чата создал бы мусорную
@@ -2164,22 +2204,27 @@ async def handle_completion(body: dict, req_id: str) -> dict:
             display_len = len(content)
             rlog(req_id, f"ACTION: wrap tool_result (fallback) → DeepSeek id={tc_id}")
             rlog(req_id, f"Tool result content ({orig_len} chars → {display_len} chars{' — TRUNCATED' if display_len < orig_len else ''}): {content[:500]}")
-        # Правила вызова тулов после каждого результата не повторяем — не работает.
-        # Вместо этого: если прошлый вызов был в неосновном формате или битый,
-        # перед результатом идёт точечное предупреждение (см. _TOOL_FORMAT_WARNING).
-        if _last_call_format_issue(messages):
+        if _flagged:
             prompt = _TOOL_FORMAT_WARNING + "\n\n" + prompt
-            rlog(req_id, "FORMAT WARNING: non-primary/malformed tool call detected — warning prepended to tool_result")
+            rlog(req_id, "FORMAT WARNING: prepended to tool_result")
     elif is_rollback:
         prompt = last_content
+        if _flagged:
+            prompt = _TOOL_FORMAT_WARNING + "\n\n" + prompt
         rlog(req_id, f"ACTION: regenerate (rollback) → raw message (no User: prefix)")
     elif is_continuation:
         prompt = last_content
+        if _flagged:
+            prompt = _TOOL_FORMAT_WARNING + "\n\n" + prompt
         rlog(req_id, f"ACTION: continue session → raw message (no User: prefix)")
     else:
         # New session — include full conversation history
         prompt = messages_to_prompt(messages, tools)
         rlog(req_id, f"ACTION: new session ({'tool_result' if is_tool_result else 'full history'}) → messages_to_prompt")
+    if _flagged and not is_tool_result:
+        # Ветка messages_to_prompt вставляет предупреждения инлайн перед
+        # tool_result; для остальных путей — общий префикс (лог для всех).
+        rlog(req_id, "FORMAT WARNING: malformed/alt tool call flagged — warning active for this turn")
 
     # ── LOG: Outgoing to DeepSeek ────────────────────────────
     rlog(req_id, f"← PROXY → DEEPSEEK  session={session_id} parent={parent_message_id}")
@@ -2324,6 +2369,11 @@ async def handle_completion(body: dict, req_id: str) -> dict:
                         had_tool_call = True
                         think_recovered = True
                         rlog(req_id, f"TOOL CALLS recovered from think (content empty): {json.dumps(tool_calls, ensure_ascii=False)}")
+
+                # Битый вызов: теги в ответе есть, валидный вызов не распознан —
+                # флагаем беседу, на следующем запросе ставится предупреждение.
+                if not had_tool_call and tools:
+                    _flag_malformed_call(messages, full_text, req_id)
 
                 if had_tool_call:
                     rlog(req_id, f"TOOL CALLS detected ({len(tool_calls)}): {json.dumps(tool_calls, ensure_ascii=False)}")
@@ -2495,6 +2545,8 @@ async def handle_completion(body: dict, req_id: str) -> dict:
     # Store session for reuse — key is hash of user messages including this turn
     tool_calls = parse_tool_calls(full_text, tools)
     had_tool_call = bool(tool_calls)
+    if not had_tool_call and tools:
+        _flag_malformed_call(messages, full_text, req_id)
     if result and result.get("lastAssistantMessageId"):
         nkey = _hash_messages(_user_messages(messages))
         pkey = _prefix_key(messages)
