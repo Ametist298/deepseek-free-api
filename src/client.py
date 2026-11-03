@@ -31,6 +31,7 @@ _RETRYABLE_FINISH_REASONS = {
     "rate_limit_reached",
     "expert_busy_use_default",
     "generation_timeout",
+    "backend_busy",
     # DeepSeek rejects concurrent generations on the same session/account with
     # "parallel_chat_limit". The bridge test (yandex-yaga) fires multiple
     # webhook requests concurrently — without serialization this reaches the
