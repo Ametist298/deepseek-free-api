@@ -478,11 +478,26 @@ def _strip_tool_tags(text: str) -> str:
     return "".join(out)
 
 
+# ─── Markdown fence defusing — examples in ``` blocks are not tool calls ─
+
+# Обезвреживать разметку внутри код-блоков И `инлайн-спанов` при ПОИСКЕ
+# вызовов: слово tool -> t00l, чтобы примеры формата и упоминания тегов
+# в тексте не исполнялись и не останавливали стрим. Только для поиска —
+# клиенту текст доставляется как есть, без подстановок.
+# False — искать разметку везде как в обычном тексте (эксперимент).
+MASK_CODE_FENCES = True
+
 _FENCE_RUN_RE = re.compile(r"(?m)^[ \t]{0,3}(?:`{3,}|~{3,})")
 _SPAN_TOKEN_RE = re.compile(r"(`{3,}|`)")
+# Гравис-обёрнутые туловые теги в прозе: `<tool_calls>`, `</tool_call>`,
+# `<parameter name="...">` и т.п. Обезвреживаются точечно, без состояния.
+_SPAN_TOOL_TAG_RE = re.compile(r"`(?:</?(?:usr_tool_calls?|usr_parameter|tool_calls?|invoke|parameter|name|arguments)\b[^`]*)`")
 
 
 def _walk_outside(seg: str, span_fn, outside_fn) -> str:
+    """Обход вне-кодового сегмента: серии из 3+ бэктиков дословно (это не
+    спаны и не фенсы), одиночные — границы инлайн-спана. К содержимому спанов
+    применяется span_fn, к остальному тексту — outside_fn."""
     m = _FENCE_RUN_RE.match(seg)
     prefix = ""
     if m:
@@ -502,6 +517,11 @@ def _walk_outside(seg: str, span_fn, outside_fn) -> str:
     tail = seg[pos:]
     out.append(span_fn(tail) if in_span else outside_fn(tail))
     return "".join(out)
+
+
+def _blank_span(piece: str) -> str:
+    """Забеливает содержимое инлайн-спана, сохраняя длину и переводы строк."""
+    return "".join(c if c == "\n" else " " for c in piece)
 
 
 def _code_segments(text: str) -> list[tuple[str, bool]]:
@@ -530,6 +550,44 @@ def _code_segments(text: str) -> list[tuple[str, bool]]:
         pos = m.end()
     segments.append((pending + text[pos:], inside))
     return segments
+
+
+def _defuse_segment(seg: str, inside: bool) -> str:
+    """Сегмент кода: tool->t00l; вне кода гравис-обёрнутые туловые теги
+    заменяются пробелами (длина сохраняется) — без stateful-обхода спанов,
+    чтобы нечётный бэктик не обезвреживал весь хвост ответа."""
+    if inside:
+        return seg.replace("tool", "t00l")
+    m = _FENCE_RUN_RE.match(seg)
+    prefix = ""
+    if m:
+        prefix = m.group(0)
+        seg = seg[m.end():]
+    return prefix + _SPAN_TOOL_TAG_RE.sub(lambda mm: "`" + " " * (len(mm.group(0)) - 2) + "`", seg)
+
+
+def _mask_code_fences(text: str, keep_vyzov: bool = False) -> str:
+    """Внутри код-блоков и инлайн-спанов заменяет 'tool' на 't00l'.
+
+    Длина сохраняется — смещения совпадают с оригиналом.
+    keep_vyzov=True — содержимое блоков ```Вызов ... ``` маски НЕ ИМЕЕТ:
+    это реальные инструментальные вызовы (см. tool_coll_header, Шаг 3).
+    """
+    if "`" not in text and "~" not in text:
+        return text
+    if keep_vyzov:
+        spans = _vyzov_block_spans(text)
+        if not spans:
+            return "".join(_defuse_segment(seg, code) for seg, code in _code_segments(text))
+        out = []
+        pos = 0
+        for s, e in spans:
+            out.append(_mask_code_fences(text[pos:s]))
+            out.append(text[s:e])  # блок вызова остаётся нетронутым
+            pos = e
+        out.append(_mask_code_fences(text[pos:]))
+        return "".join(out)
+    return "".join(_defuse_segment(seg, code) for seg, code in _code_segments(text))
 
 
 def _call_block_is_call(text: str, start: int, end: int) -> bool:
@@ -1538,7 +1596,8 @@ def parse_tool_calls(text, available_tools=None):
     обезвреживаются — примеры формата реальными вызовами не являются.
     """
     import re, json
-    text = text
+    if MASK_CODE_FENCES:
+        text = _mask_code_fences(text, keep_vyzov=True)
     text = _normalize_spaced_tags(text)
     tool_calls = []
     available_names = set()
@@ -1929,7 +1988,7 @@ async def handle_completion(body: dict, req_id: str) -> dict:
             prev_text = prev.get("content") or ""
             if isinstance(prev_text, list):
                 prev_text = "\n".join(item.get("text", "") for item in prev_text if item.get("type") == "text")
-            _masked_prev = prev_text
+            _masked_prev = _mask_code_fences(prev_text, keep_vyzov=True) if MASK_CODE_FENCES else prev_text
             if re.search(r'<usr_tool_call\s+name=', _masked_prev) or re.search(r'<tool_call\s+name=', _masked_prev) or re.search(r'<invoke\s+name=', _masked_prev) or re.search(r'<tool_call>\s*<name>', _masked_prev):
                 is_tool_result = True
                 rlog(req_id, f"DETECT: prev assistant (via scan) has tool_call XML → tool_result")
@@ -2154,7 +2213,7 @@ async def handle_completion(body: dict, req_id: str) -> dict:
                     # формат) ловится по открывающему тегу и буферизуется до конца.
                     # Длина обезвреженной копии совпадает — смещения валидны.
                     context = text_buf + text
-                    ctx = context
+                    ctx = _mask_code_fences(context, keep_vyzov=True) if MASK_CODE_FENCES else context
                     tool_fence = None
                     tool_start = _find_vyzov_open(ctx)
                     if tool_start is not None:
@@ -2221,7 +2280,7 @@ async def handle_completion(body: dict, req_id: str) -> dict:
                     else:
                     # Нарратив до/после инструментального региона. Регион — либо
                     # весь блок ```Вызов ... ``` (вместе с фенсами), либо сырой XML.
-                        masked_full = full_text
+                        masked_full = _mask_code_fences(full_text, keep_vyzov=True) if MASK_CODE_FENCES else full_text
                         spans = _vyzov_block_spans(masked_full)
                         region = None
                         # Регион — первый блок Вызов верхнего уровня, внутри которого
