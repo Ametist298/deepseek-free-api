@@ -1420,47 +1420,39 @@ _TOOL_TAG_HINT_RE = re.compile(
 
 
 def _call_format_issue(assistant_msg: dict) -> bool:
-    """True — вызов в этом assistant-сообщении был не в основном usr_-формате
-    либо является битым.
+    """True — в тексте assistant-сообщения (вне код-блоков) есть теги вызова,
+    но основного <usr_tool_call...> среди них нет.
 
-    Логика: в тексте (вне код-блоков — примеры формата там не считаются)
-    есть теги вызова (наши или дипсиковые: call/calls/parameter/invoke),
-    но основного <usr_tool_call...> нет. Значит вызов либо пришёл по
-    альтернативному формату (мы его исполняем, но формат неверный), либо
-    вообще не распознан (битый: разные открывающие/закрывающие теги и т.п.).
+    По протоколу правильный вызов живёт ВНУТРИ блока ```xml — при распознанном
+    вызове регион вырезается из контента, и клиент возвращает историю без
+    тегов вообще (пустая проверка — False, ложных срабатываний на корректные
+    вызовы нет). Теги в прозе без usr_-префикса — альтернативный формат,
+    который мы исполняем, либо битый вызов.
     """
     c = assistant_msg.get("content")
     text = c if isinstance(c, str) else ""
     outside = "".join(seg for seg, code in _code_segments(text) if not code)
     if "<usr_tool_call" in outside:
         return False  # основной формат — ок
-    if assistant_msg.get("tool_calls"):
-        return True  # распознан по альтернативному формату
     return bool(_TOOL_TAG_HINT_RE.search(outside))
 
 
 def _text_has_unparsed_tool_tags(text: str) -> bool:
-    """True — в тексте (вне код-блоков) остались теги вызова инструментов.
-
-    Вызывается для сырого ответа DeepSeek, когда валидный вызов НЕ
-    распознан: теги при отсутствии вызова — битый вызов (закрывающий
-    тег без открывающего, смесь семейств тегов и т.п.).
-    """
-    outside = "".join(seg for seg, code in _code_segments(text) if not code)
-    return bool(_TOOL_TAG_HINT_RE.search(outside))
+    """True — в сыром ответе есть теги вызова инструментов (включая содержимое
+    код-блоков: по протоколу вызов живёт в блоке ```xml, и битый вызов чаще
+    всего находится именно там)."""
+    return bool(_TOOL_TAG_HINT_RE.search(text))
 
 
-def _flag_malformed_call(messages: list[dict], full_text: str, req_id: str) -> None:
-    """Если в ответе есть теги вызова, но валидный вызов не распознан —
-    запомнить ключи беседы: на следующем запросе ставится предупреждение."""
-    if not _text_has_unparsed_tool_tags(full_text):
-        return
+def _flag_call_format_issue(messages: list[dict], req_id: str, reason: str) -> None:
+    """Запомнить ключи беседы: на следующем запросе перед промтом ставится
+    предупреждение _TOOL_FORMAT_WARNING."""
     nkey = _hash_messages(_user_messages(messages))
     _malformed_call_keys.add(nkey)
     pkey = _prefix_key(messages)
     if pkey:
         _malformed_call_keys.add(pkey)
-    rlog(req_id, f"FORMAT DETECT: tool tags present but no valid call parsed — flagged keys={nkey}/{pkey or '-'}")
+    rlog(req_id, f"FORMAT DETECT: {reason} — flagged keys={nkey}/{pkey or '-'}")
 
 
 def _last_call_format_issue(messages: list[dict]) -> bool:
@@ -2370,10 +2362,14 @@ async def handle_completion(body: dict, req_id: str) -> dict:
                         think_recovered = True
                         rlog(req_id, f"TOOL CALLS recovered from think (content empty): {json.dumps(tool_calls, ensure_ascii=False)}")
 
-                # Битый вызов: теги в ответе есть, валидный вызов не распознан —
-                # флагаем беседу, на следующем запросе ставится предупреждение.
-                if not had_tool_call and tools:
-                    _flag_malformed_call(messages, full_text, req_id)
+                # Битый или альтернативный вызов: теги без распознанного вызова,
+                # либо вызов распознан, но основного usr_-формата в ответе нет
+                # (по протоколу правильный вызов — usr_-XML внутри блока ```xml).
+                if tools:
+                    if not had_tool_call and _text_has_unparsed_tool_tags(full_text):
+                        _flag_call_format_issue(messages, req_id, "tool tags present but no valid call parsed")
+                    elif had_tool_call and not think_recovered and "<usr_tool_call" not in full_text:
+                        _flag_call_format_issue(messages, req_id, "call parsed in non-primary (non-usr) format")
 
                 if had_tool_call:
                     rlog(req_id, f"TOOL CALLS detected ({len(tool_calls)}): {json.dumps(tool_calls, ensure_ascii=False)}")
@@ -2545,8 +2541,11 @@ async def handle_completion(body: dict, req_id: str) -> dict:
     # Store session for reuse — key is hash of user messages including this turn
     tool_calls = parse_tool_calls(full_text, tools)
     had_tool_call = bool(tool_calls)
-    if not had_tool_call and tools:
-        _flag_malformed_call(messages, full_text, req_id)
+    if tools:
+        if not had_tool_call and _text_has_unparsed_tool_tags(full_text):
+            _flag_call_format_issue(messages, req_id, "tool tags present but no valid call parsed")
+        elif had_tool_call and "<usr_tool_call" not in full_text:
+            _flag_call_format_issue(messages, req_id, "call parsed in non-primary (non-usr) format")
     if result and result.get("lastAssistantMessageId"):
         nkey = _hash_messages(_user_messages(messages))
         pkey = _prefix_key(messages)
