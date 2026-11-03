@@ -366,6 +366,11 @@ _malformed_call_keys: set[str] = set()
 # (по имени из tool_call_id → assistant.tool_calls в истории).
 _nonprimary_tool_names: set[str] = set()
 
+# Битый (нераспознанный) вызов не останавливает сессию: предупреждение
+# сразу уходит в ту же сессию DeepSeek (parent = битый ответ), новый ответ
+# обрабатывается по полным правилам и уже он уходит Гермесу.
+_TOOL_RETRY_MAX = 1
+
 
 class RetryLaterError(Exception):
     """Raised when an exact retry arrives while the original request is still pending."""
@@ -1416,6 +1421,15 @@ _TOOL_FORMAT_WARNING = (
     "Использование правильного формата вызова и протокола его проверки обязательно!"
 )
 
+# Ретрай-промт при битом вызове: уходит в ту же сессию сразу после битого
+# ответа, чтобы сессия не останавливалась (см. _TOOL_RETRY_MAX).
+_TOOL_RETRY_PROMPT = (
+    _TOOL_FORMAT_WARNING
+    + "\n\nПовтори вызов инструмента целиком — выведи только исправленный XML "
+      "в блоке ```xml, строго по Шагу 3 протокола, без пояснений и без повтора "
+      "предыдущего ответа."
+)
+
 # Теги вызовов инструментов: наши (usr_) и характерные для DeepSeek
 # (call/calls/parameter/invoke без префикса). Наличие таких тегов в тексте
 # ассистента при отсутствии распознанного вызова — признак битого вызова.
@@ -2378,34 +2392,60 @@ async def handle_completion(body: dict, req_id: str) -> dict:
                     on_message_id=on_message_id_chunk,
                 )
 
-                # ── LOG: DeepSeek raw response
-                rlog(req_id, f"DEEPSEEK RESPONSE ({len(full_text)} chars text + {len(think_text)} chars think):\n{full_text}")
+                # ── Parse + retry: битый вызов не останавливает сессию ──
+                # Текст НЕ стримится живьём (буферизуется в text_buf), поэтому
+                # битый ответ можно полностью отбросить: предупреждение уходит
+                # в ту же сессию (parent = битый ответ), новый ответ проходит
+                # все те же проверки и уже он уходит Гермесу.
+                for _attempt in range(_TOOL_RETRY_MAX + 1):
+                    rlog(req_id, f"DEEPSEEK RESPONSE (attempt {_attempt + 1}, {len(full_text)} chars text + {len(think_text)} chars think):\n{full_text}")
 
-                # ── At the end: always parse full_text for tool calls ──
-                tool_calls = parse_tool_calls(full_text, tools)
-                had_tool_call = bool(tool_calls)
+                    # ── At the end: always parse full_text for tool calls ──
+                    tool_calls = parse_tool_calls(full_text, tools)
+                    had_tool_call = bool(tool_calls)
 
-                # DeepSeek reasoning-модели иногда «продумывают» вызов целиком
-                # в think-фрагменте и не дублируют его в content (текст пуст).
-                # Тогда вызов достаём из думания, иначе тул так и не выполнится.
-                think_recovered = False
-                if not had_tool_call and not full_text.strip() and think_text.strip():
-                    think_calls = parse_tool_calls(think_text, tools)
-                    if think_calls:
-                        tool_calls = think_calls
-                        had_tool_call = True
-                        think_recovered = True
-                        rlog(req_id, f"TOOL CALLS recovered from think (content empty): {json.dumps(tool_calls, ensure_ascii=False)}")
+                    # DeepSeek reasoning-модели иногда «продумывают» вызов целиком
+                    # в think-фрагменте и не дублируют его в content (текст пуст).
+                    # Тогда вызов достаём из думания, иначе тул так и не выполнится.
+                    think_recovered = False
+                    if not had_tool_call and not full_text.strip() and think_text.strip():
+                        think_calls = parse_tool_calls(think_text, tools)
+                        if think_calls:
+                            tool_calls = think_calls
+                            had_tool_call = True
+                            think_recovered = True
+                            rlog(req_id, f"TOOL CALLS recovered from think (content empty): {json.dumps(tool_calls, ensure_ascii=False)}")
 
-                # Битый или альтернативный вызов: теги без распознанного вызова,
-                # либо вызов распознан, но основного usr_-формата в ответе нет
-                # (по протоколу правильный вызов — usr_-XML внутри блока ```xml).
-                if tools:
-                    if not had_tool_call and _text_has_unparsed_tool_tags(full_text):
+                    if tools and not had_tool_call and _text_has_unparsed_tool_tags(full_text):
+                        if _attempt < _TOOL_RETRY_MAX and result and result.get("lastAssistantMessageId"):
+                            # Битый ответ отбрасываем, предупреждение — сразу в сессию.
+                            # Флаг беседы не ставим: если ретрай исправит, предупреждение
+                            # на следующий ход не нужно.
+                            rlog(req_id, "FORMAT RETRY: broken call — discarding response, warning goes to DeepSeek")
+                            full_text = ""
+                            think_text = ""
+                            text_buf = ""
+                            tool_text_buf = ""
+                            in_tool_call = False
+                            tool_fence_re = None
+                            result = await client.complete(
+                                session_id=session_id,
+                                prompt=_TOOL_RETRY_PROMPT,
+                                model_type=model_type,
+                                parent_message_id=result["lastAssistantMessageId"],
+                                thinking_enabled=thinking_enabled,
+                                search_enabled=search_enabled,
+                                req_id=req_id,
+                                on_text=on_text_chunk,
+                                on_thinking=on_thinking_chunk,
+                                on_message_id=on_message_id_chunk,
+                            )
+                            continue
                         _flag_call_format_issue(messages, req_id, "tool tags present but no valid call parsed")
-                    elif had_tool_call and not think_recovered and "<usr_tool_call" not in full_text:
+                    elif tools and had_tool_call and not think_recovered and "<usr_tool_call" not in full_text:
                         _nonprimary_tool_names.update(tc["name"] for tc in tool_calls)
                         _flag_call_format_issue(messages, req_id, "call parsed in non-primary (non-usr) format")
+                    break
 
                 if had_tool_call:
                     rlog(req_id, f"TOOL CALLS detected ({len(tool_calls)}): {json.dumps(tool_calls, ensure_ascii=False)}")
@@ -2577,6 +2617,33 @@ async def handle_completion(body: dict, req_id: str) -> dict:
     # Store session for reuse — key is hash of user messages including this turn
     tool_calls = parse_tool_calls(full_text, tools)
     had_tool_call = bool(tool_calls)
+
+    # Ретрай битого вызова (не-стриминг): тот же механизм, что в стриме —
+    # предупреждение сразу в сессию, новый ответ заменяет битый.
+    for _attempt in range(_TOOL_RETRY_MAX):
+        if not (tools and not had_tool_call and _text_has_unparsed_tool_tags(full_text)):
+            break
+        if not (result and result.get("lastAssistantMessageId")):
+            break
+        rlog(req_id, "FORMAT RETRY: broken call — discarding response, warning goes to DeepSeek")
+        _flag_call_format_issue(messages, req_id, "tool tags present but no valid call parsed (auto-retried)")
+        retry_result = await client.complete(
+            session_id=session_id,
+            prompt=_TOOL_RETRY_PROMPT,
+            model_type=model_type,
+            parent_message_id=result["lastAssistantMessageId"],
+            thinking_enabled=thinking_enabled,
+            search_enabled=search_enabled,
+            req_id=req_id,
+            on_text=on_text,
+            on_thinking=on_thinking,
+        )
+        full_text = ""
+        result = retry_result
+        rlog(req_id, f"DEEPSEEK RESPONSE (retry, {len(full_text)} chars):\n{full_text}")
+        tool_calls = parse_tool_calls(full_text, tools)
+        had_tool_call = bool(tool_calls)
+
     if tools:
         if not had_tool_call and _text_has_unparsed_tool_tags(full_text):
             _flag_call_format_issue(messages, req_id, "tool tags present but no valid call parsed")
