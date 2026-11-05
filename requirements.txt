@@ -1,0 +1,4 @@
+aiohttp>=3.9
+httpx[socks]>=0.27
+playwright>=1.40
+wasmtime>=46

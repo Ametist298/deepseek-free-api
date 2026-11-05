@@ -1,4 +1,12 @@
-node_modules/
-.browser-profile/
-auth.json
+__pycache__/
+*.pyc
+*.pyo
 *.log
+*.log.bak
+logs/server.err
+logs/server.out
+.env
+venv/
+.venv/
+*.bak
+.idea/
